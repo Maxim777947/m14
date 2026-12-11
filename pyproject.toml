@@ -1,0 +1,32 @@
+[project]
+name = "m14"
+version = "0.1.0"
+description = "Управление отзывами магазинов"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aiogram>=3.20,<4",
+    "alembic>=1.15,<2",
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "pydantic-settings>=2.8,<3",
+    "pyjwt>=2.10,<3",
+    "redis>=5,<8",
+    "sqladmin[auth]>=0.33,<0.34",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "taskiq>=0.12,<0.13",
+    "taskiq-redis>=1.0,<2",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["ruff>=0.11,<1"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

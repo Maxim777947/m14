@@ -1,0 +1,88 @@
+x-app: &app
+  build: .
+  image: m14-app:local
+  restart: unless-stopped
+
+x-database-url: &database-url postgresql+asyncpg://m14:m14@postgres:5432/m14
+x-redis-url: &redis-url redis://redis:6379/0
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: m14
+      POSTGRES_USER: m14
+      POSTGRES_PASSWORD: m14
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "m14", "-d", "m14"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    <<: *app
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:create_app --factory --host 0.0.0.0"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: *database-url
+      REDIS_URL: *redis-url
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      TELEGRAM_AUTH_TTL_SECONDS: ${TELEGRAM_AUTH_TTL_SECONDS:-300}
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-3600}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
+      ADMIN_HTTPS_ONLY: ${ADMIN_HTTPS_ONLY:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  bot:
+    <<: *app
+    command: ["python", "-m", "app.bot"]
+    environment:
+      DATABASE_URL: *database-url
+      REDIS_URL: *redis-url
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      TELEGRAM_AUTH_TTL_SECONDS: ${TELEGRAM_AUTH_TTL_SECONDS:-300}
+    depends_on:
+      api:
+        condition: service_healthy
+
+  worker-reviews:
+    <<: *app
+    command: ["taskiq", "worker", "app.worker:broker", "--workers", "1"]
+    environment:
+      REDIS_URL: *redis-url
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:

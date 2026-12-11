@@ -1,0 +1,6 @@
+.env
+__pycache__
+.vscode
+xray/config.json
+.venv/
+.ruff_cache/
