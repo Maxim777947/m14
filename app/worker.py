@@ -11,7 +11,9 @@ from app.infrastructure.db import create_database_engine
 settings = Settings()
 engine = create_database_engine(settings.database_url)
 broker = create_reviews_broker(settings)
-register_catalog_sync(broker, async_sessionmaker(engine), settings.shop_cipher())
+mock_mode = settings.marketplace_mock_mode
+fernet = None if mock_mode else settings.shop_cipher()
+register_catalog_sync(broker, async_sessionmaker(engine), fernet, mock_mode=mock_mode)
 
 
 @broker.on_event(TaskiqEvents.WORKER_SHUTDOWN)

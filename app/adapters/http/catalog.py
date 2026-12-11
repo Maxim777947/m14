@@ -20,6 +20,7 @@ from taskiq.exceptions import SendTaskError
 from app.adapters.http.auth import bearer, invalid_session
 from app.application.auth import SessionService
 from app.infrastructure.db.models import Product, Shop
+from app.infrastructure.demo_catalog import DEMO_SHOP_EXTERNAL_ID
 from app.infrastructure.marketplaces import InvalidCredentials, MarketplaceError, catalog_client
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ class ShopCreate(BaseModel):
 
     name: ShopName
     marketplace: Marketplace
-    api_key: SecretStr = Field(min_length=1, max_length=4096)
+    api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     client_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
     sandbox: bool = False
 
@@ -86,6 +87,12 @@ class ShopView(BaseModel):
     reviews_mode: ReviewsMode
     repricer_mode: Literal["coming_soon"] = "coming_soon"
     sync_status: Literal["idle", "pending", "ready", "failed"]
+
+
+class CatalogConfig(BaseModel):
+    """Marketplaces mode used by the dashboard and worker."""
+
+    mock_mode: bool
 
 
 class ProductView(BaseModel):
@@ -133,6 +140,8 @@ def create_catalog_router(
     sessions: async_sessionmaker,
     fernet: Fernet | None,
     enqueue: Callable[[int, str], Awaitable[object]],
+    *,
+    mock_mode: bool = False,
 ) -> APIRouter:
     """Build the shop and product routes with the shared account session."""
     router = APIRouter(prefix="/api/v1", route_class=CatalogRoute)
@@ -150,8 +159,12 @@ def create_catalog_router(
     Owner = Annotated[int, Depends(owner)]
     Database = Annotated[AsyncSession, Depends(database)]
 
+    def owned_shops(user_id: int):
+        demo_shop = Shop.external_id == DEMO_SHOP_EXTERNAL_ID
+        return select(Shop).where(Shop.user_id == user_id, demo_shop if mock_mode else ~demo_shop)
+
     async def get_owned_shop(db: AsyncSession, user_id: int, shop_id: int, *, lock: bool = False) -> Shop:
-        query = select(Shop).where(Shop.user_id == user_id, Shop.id == shop_id)
+        query = owned_shops(user_id).where(Shop.id == shop_id)
         shop = await db.scalar(query.with_for_update() if lock else query)
         if shop is None:
             raise HTTPException(404, "Магазин не найден.")
@@ -181,32 +194,46 @@ def create_catalog_router(
     def set_key(shop: Shop, api_key: str, encryption: Fernet) -> None:
         shop.api_key_encrypted = encryption.encrypt(api_key.encode()).decode()
         shop.api_key_masked = f"{api_key[:6]}...{api_key[-3:]}" if len(api_key) > 12 else "***"
+
+    def prepare_sync(shop: Shop) -> None:
         shop.sync_id = uuid4().hex
         shop.sync_status = "pending"
 
+    @router.get("/catalog/config", tags=["shops"])
+    async def catalog_config(_user_id: Owner) -> CatalogConfig:
+        return CatalogConfig(mock_mode=mock_mode)
+
     @router.get("/shops", tags=["shops"])
     async def list_shops(user_id: Owner, db: Database) -> list[ShopView]:
-        return list(await db.scalars(select(Shop).where(Shop.user_id == user_id).order_by(Shop.id)))
+        return list(await db.scalars(owned_shops(user_id).order_by(Shop.id)))
 
     @router.post("/shops", status_code=201, tags=["shops"])
     async def create_shop(data: ShopCreate, user_id: Owner, db: Database) -> ShopView:
-        if data.marketplace == "ozon" and (data.client_id is None or data.sandbox):
-            raise HTTPException(422, "Для Ozon укажите Client ID. Песочница доступна для Wildberries.")
-        if data.marketplace == "wb" and data.client_id is not None:
-            raise HTTPException(422, "Wildberries не использует Client ID.")
-        encryption = cipher()
-        api_key = data.api_key.get_secret_value().strip()
-        seller_id = await validate_key(data.marketplace, api_key, data.client_id or "", data.sandbox)
-        # Keep test and production connections distinct even when WB returns the same seller ID.
         shop = Shop(
             user_id=user_id,
             marketplace=data.marketplace,
             name=data.name,
             reviews_mode="test",
             sandbox=data.sandbox,
-            external_id=f"sandbox:{seller_id}" if data.sandbox else seller_id,
         )
-        set_key(shop, api_key, encryption)
+        if mock_mode:
+            if data.api_key is not None or data.client_id is not None or data.sandbox:
+                raise HTTPException(422, "Для демомагазина достаточно выбрать площадку и указать название.")
+            shop.external_id = DEMO_SHOP_EXTERNAL_ID
+        else:
+            if data.api_key is None:
+                raise HTTPException(422, "Укажите API-ключ магазина.")
+            if data.marketplace == "ozon" and (data.client_id is None or data.sandbox):
+                raise HTTPException(422, "Для Ozon укажите Client ID. Песочница доступна для Wildberries.")
+            if data.marketplace == "wb" and data.client_id is not None:
+                raise HTTPException(422, "Wildberries не использует Client ID.")
+            encryption = cipher()
+            api_key = data.api_key.get_secret_value().strip()
+            seller_id = await validate_key(data.marketplace, api_key, data.client_id or "", data.sandbox)
+            # Keep WB sandbox and production connections distinct even when WB returns the same seller ID.
+            shop.external_id = f"sandbox:{seller_id}" if data.sandbox else seller_id
+            set_key(shop, api_key, encryption)
+        prepare_sync(shop)
         statement = insert(Shop).values(
             user_id=shop.user_id,
             marketplace=shop.marketplace,
@@ -224,6 +251,8 @@ def create_catalog_router(
             ).returning(Shop)
         )
         if created is None:
+            if mock_mode:
+                raise HTTPException(409, "Демомагазин этой площадки уже подключён.")
             raise HTTPException(409, "Этот магазин уже подключён.")
         await db.commit()
         return await schedule(db, created)
@@ -235,6 +264,8 @@ def create_catalog_router(
     @router.patch("/shops/{shop_id}", tags=["shops"])
     async def update_shop(shop_id: ResourceId, data: ShopUpdate, user_id: Owner, db: Database) -> ShopView:
         if data.api_key is not None:
+            if mock_mode:
+                raise HTTPException(422, "Демомагазину не нужен API-ключ.")
             encryption = cipher()
             shop = await get_owned_shop(db, user_id, shop_id)
             marketplace, external_id, sandbox = shop.marketplace, shop.external_id, shop.sandbox
@@ -246,6 +277,7 @@ def create_catalog_router(
         shop = await get_owned_shop(db, user_id, shop_id, lock=True)
         if data.api_key is not None:
             set_key(shop, api_key, encryption)
+            prepare_sync(shop)
         if data.name is not None:
             shop.name = data.name
         if data.reviews_mode is not None:
@@ -262,11 +294,11 @@ def create_catalog_router(
     @router.post("/shops/{shop_id}/sync", status_code=202, tags=["shops"])
     async def retry_sync(shop_id: ResourceId, user_id: Owner, db: Database) -> ShopView:
         shop = await get_owned_shop(db, user_id, shop_id, lock=True)
-        cipher()
-        if shop.api_key_encrypted is None:
-            raise HTTPException(409, "Сначала укажите ключ магазина.")
-        shop.sync_id = uuid4().hex
-        shop.sync_status = "pending"
+        if not mock_mode:
+            cipher()
+            if shop.api_key_encrypted is None:
+                raise HTTPException(409, "Сначала укажите ключ магазина.")
+        prepare_sync(shop)
         await db.commit()
         return await schedule(db, shop)
 
@@ -279,11 +311,10 @@ def create_catalog_router(
         after: Annotated[int, Query(ge=0, le=MAX_ID)] = 0,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
     ) -> ProductPage:
-        query = (
-            select(Product).join(Shop, Shop.id == Product.shop_id).where(Shop.user_id == user_id, Product.id > after)
-        )
+        shops = owned_shops(user_id)
         if shop_id is not None:
-            query = query.where(Shop.id == shop_id)
+            shops = shops.where(Shop.id == shop_id)
+        query = select(Product).where(Product.shop_id.in_(shops.with_only_columns(Shop.id)), Product.id > after)
         if article := q.strip():
             query = query.where(
                 or_(
@@ -299,10 +330,10 @@ def create_catalog_router(
 
     @router.patch("/products/{product_id}", tags=["products"])
     async def update_product(product_id: ResourceId, data: ProductUpdate, user_id: Owner, db: Database) -> ProductView:
-        owned_shops = select(Shop.id).where(Shop.user_id == user_id)
+        shop_ids = owned_shops(user_id).with_only_columns(Shop.id)
         product = await db.scalar(
             update(Product)
-            .where(Product.id == product_id, Product.shop_id.in_(owned_shops))
+            .where(Product.id == product_id, Product.shop_id.in_(shop_ids))
             .values(seo_keywords=list(dict.fromkeys(data.seo_keywords)))
             .returning(Product)
         )

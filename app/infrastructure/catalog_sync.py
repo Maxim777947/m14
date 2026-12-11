@@ -9,12 +9,31 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.infrastructure.db.models import Product, Shop
+from app.infrastructure.demo_catalog import DEMO_PRODUCTS, DEMO_SHOP_EXTERNAL_ID
 from app.infrastructure.marketplaces import CatalogItem, catalog_client
 
 logger = logging.getLogger(__name__)
 
 
-def register_catalog_sync(broker, sessions: async_sessionmaker, fernet: Fernet | None):
+async def fetch_catalog(shop: Shop, fernet: Fernet | None, mock_mode: bool) -> dict[str, CatalogItem]:
+    """Load fixtures locally or fetch all pages from an authenticated marketplace."""
+    is_demo = shop.external_id == DEMO_SHOP_EXTERNAL_ID
+    if is_demo != mock_mode:
+        raise ValueError("Shop belongs to a different marketplace mode")
+    if is_demo:
+        return {item.external_id: item for item in DEMO_PRODUCTS[shop.marketplace]}
+
+    if fernet is None or shop.api_key_encrypted is None:
+        raise ValueError("Shop encryption is unavailable")
+    api_key = fernet.decrypt(shop.api_key_encrypted.encode()).decode()
+    items: dict[str, CatalogItem] = {}
+    async with catalog_client(shop.marketplace, api_key, shop.external_id, shop.sandbox) as client:
+        async for page in client.pages():
+            items.update((item.external_id, item) for item in page)
+    return items
+
+
+def register_catalog_sync(broker, sessions: async_sessionmaker, fernet: Fernet | None, *, mock_mode: bool = False):
     """Register the same task on the API producer and the Taskiq worker."""
 
     @broker.task(task_name="sync_shop_products")
@@ -27,14 +46,7 @@ def register_catalog_sync(broker, sessions: async_sessionmaker, fernet: Fernet |
             return
 
         try:
-            if fernet is None or shop.api_key_encrypted is None:
-                raise ValueError("Shop encryption is unavailable")
-            api_key = fernet.decrypt(shop.api_key_encrypted.encode()).decode()
-            items: dict[str, CatalogItem] = {}
-            async with catalog_client(shop.marketplace, api_key, shop.external_id, shop.sandbox) as client:
-                async for page in client.pages():
-                    items.update((item.external_id, item) for item in page)
-
+            items = await fetch_catalog(shop, fernet, mock_mode)
             async with sessions.begin() as session:
                 current = await session.scalar(active_shop.with_for_update())
                 if current is None:

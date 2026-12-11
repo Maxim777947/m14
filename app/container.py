@@ -63,14 +63,15 @@ def create_app() -> FastAPI:
     if not settings.admin_username or not admin_password:
         raise ValueError("Укажите ADMIN_USERNAME и ADMIN_PASSWORD.")
 
-    fernet = settings.shop_cipher()
+    mock_mode = settings.marketplace_mock_mode
+    fernet = None if mock_mode else settings.shop_cipher()
     container = create_container(settings)
     sessions = SessionService(
         container.accounts, JwtAccessTokens(jwt_secret, settings.jwt_ttl_seconds), container.auth.logins
     )
     database = async_sessionmaker(container.engine, expire_on_commit=False)
     broker = create_reviews_broker(settings)
-    sync_shop_products = register_catalog_sync(broker, database, fernet)
+    sync_shop_products = register_catalog_sync(broker, database, fernet, mock_mode=mock_mode)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -85,7 +86,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="M14", lifespan=lifespan)
     app.include_router(create_auth_router(container.auth, sessions))
-    app.include_router(create_catalog_router(sessions, database, fernet, sync_shop_products.kiq))
+    app.include_router(create_catalog_router(sessions, database, fernet, sync_shop_products.kiq, mock_mode=mock_mode))
     mount_admin(
         app,
         container.engine,
@@ -122,5 +123,6 @@ async def run_bot() -> None:
 
 
 def create_reviews_broker(settings: Settings) -> RedisStreamBroker:
-    """Подключить Taskiq к выделенной очереди отзывов в Redis."""
-    return RedisStreamBroker(settings.redis_url, queue_name="reviews", consumer_group_name="reviews", consumer_id="0")
+    """Использовать отдельную очередь Redis для задач демокаталога."""
+    queue = "catalog-mock" if settings.marketplace_mock_mode else "reviews"
+    return RedisStreamBroker(settings.redis_url, queue_name=queue, consumer_group_name=queue, consumer_id="0")

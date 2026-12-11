@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     admin_session_secret: SecretStr = SecretStr("")
     admin_https_only: bool = True
     shop_fernet_key: SecretStr = SecretStr("")
+    marketplace_mock_mode: bool = False
 
     def shop_cipher(self) -> Fernet | None:
         """Прочитать общий ключ шифрования магазинов для API и Taskiq."""
