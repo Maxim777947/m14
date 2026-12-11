@@ -9,7 +9,11 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
-RUN uv sync --locked --no-dev && useradd --system --uid 10001 m14
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && uv sync --locked --no-dev \
+    && useradd --system --uid 10001 m14
 
 COPY alembic.ini .
 COPY alembic alembic

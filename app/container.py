@@ -13,8 +13,11 @@ from taskiq_redis import RedisStreamBroker
 from app.adapters.http.admin import AdminAuth, mount_admin
 from app.adapters.http.auth import create_auth_router
 from app.adapters.http.catalog import create_catalog_router
+from app.adapters.http.reviews import create_reviews_router
+from app.adapters.telegram.reviews import create_reviews_telegram_router
 from app.adapters.telegram.router import create_telegram_router
 from app.application.auth import AuthService, SessionService
+from app.application.reviews import ReviewService
 from app.config import Settings
 from app.infrastructure.catalog_sync import register_catalog_sync
 from app.infrastructure.db import create_database_engine
@@ -22,6 +25,7 @@ from app.infrastructure.db.accounts import PostgresAccounts
 from app.infrastructure.db.models import Subscription, User
 from app.infrastructure.jwt import JwtAccessTokens
 from app.infrastructure.redis_auth import RedisLoginStore
+from app.infrastructure.review_tasks import register_review_tasks
 
 
 @dataclass(slots=True)
@@ -47,7 +51,11 @@ def create_container(settings: Settings) -> Container:
         raise ValueError("Укажите BOT_USERNAME.")
     engine = create_database_engine(settings.database_url)
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
-    accounts = PostgresAccounts(async_sessionmaker(engine))
+    accounts = PostgresAccounts(
+        async_sessionmaker(engine),
+        settings.review_trial_limit,
+        settings.review_paid_limit,
+    )
     auth = AuthService(accounts, RedisLoginStore(redis), settings.bot_username, settings.telegram_auth_ttl_seconds)
     return Container(engine, redis, accounts, auth)
 
@@ -72,6 +80,8 @@ def create_app() -> FastAPI:
     database = async_sessionmaker(container.engine, expire_on_commit=False)
     broker = create_reviews_broker(settings)
     sync_shop_products = register_catalog_sync(broker, database, fernet, mock_mode=mock_mode)
+    review_service = ReviewService(settings, database, container.redis, fernet)
+    poll_reviews, analyze_report = register_review_tasks(broker, review_service)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -87,6 +97,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="M14", lifespan=lifespan)
     app.include_router(create_auth_router(container.auth, sessions))
     app.include_router(create_catalog_router(sessions, database, fernet, sync_shop_products.kiq, mock_mode=mock_mode))
+    app.include_router(create_reviews_router(sessions, review_service, poll_reviews.kiq, analyze_report.kiq))
     mount_admin(
         app,
         container.engine,
@@ -117,6 +128,13 @@ async def run_bot() -> None:
         try:
             dispatcher = Dispatcher()
             dispatcher.include_router(create_telegram_router(container.auth))
+            reviews = ReviewService(
+                settings,
+                async_sessionmaker(container.engine, expire_on_commit=False),
+                container.redis,
+                None if settings.marketplace_mock_mode else settings.shop_cipher(),
+            )
+            dispatcher.include_router(create_reviews_telegram_router(reviews))
             await dispatcher.start_polling(bot, close_bot_session=False)
         finally:
             await container.close()

@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
 from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -119,7 +119,15 @@ class ProductPage(BaseModel):
 class ProductUpdate(BaseModel):
     """Keywords supplied to the AI for this product."""
 
-    seo_keywords: list[Keyword] = Field(max_length=30)
+    seo_keywords: list[Keyword] = Field(max_length=5)
+
+    @field_validator("seo_keywords")
+    @classmethod
+    def check_keyword_count(cls, keywords: list[str]) -> list[str]:
+        phrases = list(dict.fromkeys(keywords))
+        if len(phrases) == 1:
+            raise ValueError("Укажите 2–5 разных SEO-фраз или очистите список.")
+        return phrases
 
 
 async def validate_key(marketplace: str, api_key: str, client_id: str, sandbox: bool) -> str:
@@ -334,7 +342,7 @@ def create_catalog_router(
         product = await db.scalar(
             update(Product)
             .where(Product.id == product_id, Product.shop_id.in_(shop_ids))
-            .values(seo_keywords=list(dict.fromkeys(data.seo_keywords)))
+            .values(seo_keywords=data.seo_keywords)
             .returning(Product)
         )
         if product is None:

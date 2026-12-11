@@ -60,6 +60,9 @@ def register_catalog_sync(broker, sessions: async_sessionmaker, fernet: Fernet |
                                 "article": item.article[:255],
                                 "name": item.name[:255],
                                 "photo_url": item.photo_url,
+                                "marketplace_sku": item.marketplace_sku,
+                                "category": item.category[:255] if item.category else None,
+                                "characteristics": item.characteristics,
                             }
                             for item in batch
                         ]
@@ -71,6 +74,9 @@ def register_catalog_sync(broker, sessions: async_sessionmaker, fernet: Fernet |
                                 "article": statement.excluded.article,
                                 "name": statement.excluded.name,
                                 "photo_url": statement.excluded.photo_url,
+                                "marketplace_sku": statement.excluded.marketplace_sku,
+                                "category": statement.excluded.category,
+                                "characteristics": statement.excluded.characteristics,
                             },
                         )
                     )

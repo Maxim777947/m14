@@ -10,6 +10,7 @@ dependencies = [
     "cryptography>=51.0.1",
     "fastapi>=0.115,<1",
     "httpx>=0.29.0",
+    "openai>=3.66.0",
     "pydantic-settings>=2.8,<3",
     "pyjwt>=2.10,<3",
     "redis>=5,<8",

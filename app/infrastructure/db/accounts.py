@@ -3,20 +3,23 @@
 from datetime import UTC, datetime
 from math import ceil
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.auth import TRIAL_DURATION, Account, AccountUsage, Plan, TelegramIdentity
-from app.infrastructure.db.models import Feedback, Product, Shop, Subscription, User
+from app.infrastructure.db.models import Subscription, User
 
 
 class PostgresAccounts:
     """Реализует атомарную регистрацию с единственной пробной подпиской."""
 
-    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, sessions: async_sessionmaker[AsyncSession], trial_limit: int = 50, paid_limit: int = 1000
+    ) -> None:
         """Получить фабрику сессий."""
         self._sessions = sessions
+        self._limits = {Plan.TRIAL: trial_limit, Plan.PAID: paid_limit}
 
     async def get_or_register(self, identity: TelegramIdentity) -> int:
         """Обновить Telegram-профиль или создать его вместе с trial."""
@@ -53,14 +56,7 @@ class PostgresAccounts:
     async def get_usage(self, user_id: int) -> AccountUsage | None:
         """Прочитать подписку и число ответов с начала месяца UTC."""
         now = datetime.now(UTC)
-        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        replies = (
-            select(func.count(Feedback.id))
-            .join(Product, Product.id == Feedback.product_id)
-            .join(Shop, Shop.id == Product.shop_id)
-            .where(Shop.user_id == user_id, Feedback.replied_at >= month_start)
-            .scalar_subquery()
-        )
+        replies = case((Subscription.ai_period == now.date().replace(day=1), Subscription.ai_used), else_=0)
         query = (
             select(Subscription.plan, Subscription.expires_at, replies)
             .select_from(User)
@@ -73,4 +69,5 @@ class PostgresAccounts:
             return None
         plan, expires_at, replies_used = row
         remaining = max(0, ceil((expires_at - now).total_seconds() / 86400)) if expires_at is not None else None
-        return AccountUsage(Plan(plan) if plan is not None else None, expires_at, remaining, replies_used)
+        current_plan = Plan(plan) if plan is not None else None
+        return AccountUsage(current_plan, expires_at, remaining, replies_used, self._limits.get(current_plan))

@@ -1,7 +1,7 @@
 """Read-only gateways for the WB and Ozon product catalogs."""
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -25,6 +25,9 @@ class CatalogItem:
     article: str
     name: str
     photo_url: str | None
+    marketplace_sku: str | None = None
+    category: str | None = None
+    characteristics: dict[str, str] = field(default_factory=dict)
 
 
 def photo_url(value: object) -> str | None:
@@ -128,7 +131,21 @@ class WildberriesClient(CatalogClient):
                 photos = card.get("photos") or []
                 first_photo = photos[0] if photos else {}
                 image = photo_url(first_photo.get("c246x328")) or photo_url(first_photo.get("big"))
-                items.append(CatalogItem(external_id, article, card.get("title") or article, image))
+                characteristics = {
+                    str(item["name"])[:100]: str(item["value"])[:255]
+                    for item in (card.get("characteristics") or [])[:20]
+                    if item.get("name") and item.get("value")
+                }
+                items.append(
+                    CatalogItem(
+                        external_id,
+                        article,
+                        card.get("title") or article,
+                        image,
+                        category=card.get("subjectName"),
+                        characteristics=characteristics,
+                    )
+                )
             yield items
             if len(items) < cursor["limit"]:
                 return
@@ -164,6 +181,17 @@ class OzonClient(CatalogClient):
             await self.product_details(result["items"])
         return self.client_id
 
+    async def product_attributes(self, items: list[dict]) -> dict[str, dict]:
+        """Get trusted dimensions and attributes with the catalog's read-only scope."""
+        try:
+            data = await self.request(
+                "/v4/product/info/attributes",
+                {"filter": {"product_id": [str(item["product_id"]) for item in items]}, "limit": 100},
+            )
+        except MarketplaceError:
+            return {}
+        return {str(item["id"]): item for item in data.get("result", [])}
+
     async def pages(self) -> AsyncIterator[list[CatalogItem]]:
         last_id = ""
         while True:
@@ -171,6 +199,7 @@ class OzonClient(CatalogClient):
             if not result["items"]:
                 return
             items = []
+            attributes = await self.product_attributes(result["items"])
             for product in await self.product_details(result["items"]):
                 external_id = str(product["id"])
                 article = product.get("offer_id") or external_id
@@ -179,7 +208,28 @@ class OzonClient(CatalogClient):
                     primary = [primary]
                 photos = primary + (product.get("images") or [])
                 image = next((url for image in photos if (url := photo_url(image))), None)
-                items.append(CatalogItem(external_id, article, product.get("name") or article, image))
+                info = attributes.get(external_id, {})
+                characteristics = {}
+                for label, key in (("Ширина", "width"), ("Высота", "height"), ("Длина", "depth")):
+                    if info.get(key) and info.get("dimension_unit"):
+                        characteristics[label] = f"{info[key]} {info['dimension_unit']}"
+                if info.get("weight") and info.get("weight_unit"):
+                    characteristics["Вес"] = f"{info['weight']} {info['weight_unit']}"
+                sku = product.get("sku") or next(
+                    (source.get("sku") for source in (product.get("sources") or []) if source.get("sku")), None
+                )
+                category = info.get("description_category_id") or product.get("description_category_id")
+                items.append(
+                    CatalogItem(
+                        external_id,
+                        article,
+                        product.get("name") or article,
+                        image,
+                        str(sku) if sku else None,
+                        str(category) if category else None,
+                        characteristics,
+                    )
+                )
             yield items
             next_id = result.get("last_id")
             if not next_id:

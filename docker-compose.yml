@@ -5,6 +5,17 @@ x-app: &app
 
 x-database-url: &database-url ${DATABASE_URL:?set DATABASE_URL in .env}
 x-redis-url: &redis-url redis://redis:6379/0
+x-review-env: &review-env
+  SHOP_FERNET_KEY: ${SHOP_FERNET_KEY:-}
+  MARKETPLACE_MOCK_MODE: ${MARKETPLACE_MOCK_MODE:-false}
+  REVIEW_AI_PROVIDER: ${REVIEW_AI_PROVIDER:-openai}
+  REVIEW_AI_MODEL: ${REVIEW_AI_MODEL:-}
+  REVIEW_AI_KEY: ${REVIEW_AI_KEY:-}
+  REVIEW_AI_BASE_URL: ${REVIEW_AI_BASE_URL:-}
+  REVIEW_AI_PROJECT: ${REVIEW_AI_PROJECT:-}
+  REVIEW_TRIAL_LIMIT: ${REVIEW_TRIAL_LIMIT:-50}
+  REVIEW_PAID_LIMIT: ${REVIEW_PAID_LIMIT:-1000}
+  OZON_REVIEW_INTERVAL: ${OZON_REVIEW_INTERVAL:-1.0}
 
 services:
   postgres:
@@ -40,14 +51,13 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      <<: *review-env
       DATABASE_URL: *database-url
       REDIS_URL: *redis-url
       BOT_USERNAME: ${BOT_USERNAME:-}
       TELEGRAM_AUTH_TTL_SECONDS: ${TELEGRAM_AUTH_TTL_SECONDS:-300}
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-3600}
-      SHOP_FERNET_KEY: ${SHOP_FERNET_KEY:-}
-      MARKETPLACE_MOCK_MODE: ${MARKETPLACE_MOCK_MODE:-false}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
@@ -67,6 +77,7 @@ services:
     <<: *app
     command: ["python", "-m", "app.bot"]
     environment:
+      <<: *review-env
       DATABASE_URL: *database-url
       REDIS_URL: *redis-url
       BOT_TOKEN: ${BOT_TOKEN:-}
@@ -80,9 +91,20 @@ services:
     <<: *app
     command: ["taskiq", "worker", "app.worker:broker", "--workers", "1"]
     environment:
+      <<: *review-env
       DATABASE_URL: *database-url
       REDIS_URL: *redis-url
-      SHOP_FERNET_KEY: ${SHOP_FERNET_KEY:-}
+      BOT_TOKEN: ${BOT_TOKEN:-}
+    depends_on:
+      api:
+        condition: service_healthy
+
+  scheduler-reviews:
+    <<: *app
+    command: ["taskiq", "scheduler", "app.worker:scheduler"]
+    environment:
+      DATABASE_URL: *database-url
+      REDIS_URL: *redis-url
       MARKETPLACE_MOCK_MODE: ${MARKETPLACE_MOCK_MODE:-false}
     depends_on:
       api:

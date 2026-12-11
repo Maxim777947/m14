@@ -1,5 +1,7 @@
 """Настройки API, бота и фонового обработчика."""
 
+from typing import Literal
+
 from cryptography.fernet import Fernet
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,6 +25,14 @@ class Settings(BaseSettings):
     admin_https_only: bool = True
     shop_fernet_key: SecretStr = SecretStr("")
     marketplace_mock_mode: bool = False
+    review_ai_provider: Literal["openai", "deepseek", "yandex"] = "openai"
+    review_ai_key: SecretStr = SecretStr("")
+    review_ai_base_url: str = ""
+    review_ai_model: str = ""
+    review_ai_project: str = ""
+    review_trial_limit: int = Field(default=50, ge=0)
+    review_paid_limit: int = Field(default=1000, ge=0)
+    ozon_review_interval: float = Field(default=1.0, ge=0.1)
 
     def shop_cipher(self) -> Fernet | None:
         """Прочитать общий ключ шифрования магазинов для API и Taskiq."""

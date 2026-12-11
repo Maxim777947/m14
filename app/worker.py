@@ -1,22 +1,33 @@
 """Точка входа Taskiq для фоновых задач магазинов."""
 
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from taskiq import TaskiqEvents, TaskiqState
+from taskiq import TaskiqEvents, TaskiqScheduler, TaskiqState
+from taskiq.schedule_sources import LabelScheduleSource
 
+from app.application.reviews import ReviewService
 from app.config import Settings
 from app.container import create_reviews_broker
 from app.infrastructure.catalog_sync import register_catalog_sync
 from app.infrastructure.db import create_database_engine
+from app.infrastructure.review_tasks import register_review_tasks
 
 settings = Settings()
 engine = create_database_engine(settings.database_url)
 broker = create_reviews_broker(settings)
 mock_mode = settings.marketplace_mock_mode
 fernet = None if mock_mode else settings.shop_cipher()
-register_catalog_sync(broker, async_sessionmaker(engine), fernet, mock_mode=mock_mode)
+sessions = async_sessionmaker(engine, expire_on_commit=False)
+redis = Redis.from_url(settings.redis_url, decode_responses=True)
+register_catalog_sync(broker, sessions, fernet, mock_mode=mock_mode)
+register_review_tasks(broker, ReviewService(settings, sessions, redis, fernet))
+scheduler = TaskiqScheduler(broker, sources=[LabelScheduleSource(broker)])
 
 
 @broker.on_event(TaskiqEvents.WORKER_SHUTDOWN)
 async def close_database(_: TaskiqState) -> None:
     """Закрыть пул PostgreSQL при остановке обработчика."""
-    await engine.dispose()
+    try:
+        await redis.aclose()
+    finally:
+        await engine.dispose()
