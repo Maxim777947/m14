@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from secrets import token_urlsafe
 
-from app.domain.auth import Account, TelegramIdentity
+from app.domain.auth import Account, AccountUsage, TelegramIdentity
 from app.domain.ports import AccessTokens, Accounts, LoginStore
 
 SECRET_PATTERN = r"^[A-Za-z0-9_-]{43}$"
@@ -66,3 +66,8 @@ class SessionService:
         """Найти пользователя по действительному JWT."""
         user_id = self.tokens.subject(token)
         return await self.accounts.get(user_id) if user_id is not None else None
+
+    async def current_usage(self, token: str) -> AccountUsage | None:
+        """Прочитать подписку и использованные ответы по действительному JWT."""
+        user_id = self.tokens.subject(token)
+        return await self.accounts.get_usage(user_id) if user_id is not None else None

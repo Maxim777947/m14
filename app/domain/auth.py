@@ -1,7 +1,7 @@
 """Данные пользователя и правила пробной подписки."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 TRIAL_DURATION = timedelta(days=5)
@@ -31,3 +31,14 @@ class Account:
     telegram_id: int
     username: str | None
     first_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class AccountUsage:
+    """Подписка и использованные ответы владельца аккаунта."""
+
+    plan: Plan | None
+    subscription_expires_at: datetime | None
+    subscription_days_remaining: int | None
+    replies_used: int
+    replies_limit: int | None = None

@@ -2,7 +2,7 @@
 
 from typing import Protocol
 
-from app.domain.auth import Account, TelegramIdentity
+from app.domain.auth import Account, AccountUsage, TelegramIdentity
 
 
 class Accounts(Protocol):
@@ -13,6 +13,9 @@ class Accounts(Protocol):
 
     async def get(self, user_id: int) -> Account | None:
         """Получить пользователя по ID."""
+
+    async def get_usage(self, user_id: int) -> AccountUsage | None:
+        """Получить подписку и использованные ответы пользователя."""
 
 
 class LoginStore(Protocol):

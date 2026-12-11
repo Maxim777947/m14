@@ -8,9 +8,16 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from app.application.auth import SECRET_PATTERN, AuthService, LoginRequest, SessionService
-from app.domain.auth import Account
+from app.domain.auth import Account, AccountUsage
 
 bearer = HTTPBearer(auto_error=False)
+
+
+def invalid_session() -> HTTPException:
+    """Сформировать ошибку для отсутствующей или недействительной сессии."""
+    return HTTPException(
+        status.HTTP_401_UNAUTHORIZED, "Требуется действительный токен", headers={"WWW-Authenticate": "Bearer"}
+    )
 
 
 class ExchangeRequest(BaseModel):
@@ -63,10 +70,20 @@ def create_auth_router(auth: AuthService, sessions: SessionService) -> APIRouter
         """Вернуть профиль владельца действительного JWT."""
         account = await sessions.current_account(credentials.credentials) if credentials else None
         if account is None:
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED, "Требуется действительный токен", headers={"WWW-Authenticate": "Bearer"}
-            )
+            raise invalid_session()
         response.headers["Cache-Control"] = "no-store"
         return account
+
+    @router.get("/account/usage", tags=["account"])
+    async def usage(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+        response: Response,
+    ) -> AccountUsage:
+        """Вернуть подписку и использованные ответы владельца JWT."""
+        account_usage = await sessions.current_usage(credentials.credentials) if credentials else None
+        if account_usage is None:
+            raise invalid_session()
+        response.headers["Cache-Control"] = "no-store"
+        return account_usage
 
     return router

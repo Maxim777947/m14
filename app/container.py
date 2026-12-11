@@ -7,14 +7,17 @@ from aiogram import Bot, Dispatcher
 from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from taskiq_redis import RedisStreamBroker
 
 from app.adapters.http.admin import AdminAuth, mount_admin
 from app.adapters.http.auth import create_auth_router
+from app.adapters.http.catalog import create_catalog_router
 from app.adapters.telegram.router import create_telegram_router
 from app.application.auth import AuthService, SessionService
 from app.config import Settings
+from app.infrastructure.catalog_sync import register_catalog_sync
+from app.infrastructure.db import create_database_engine
 from app.infrastructure.db.accounts import PostgresAccounts
 from app.infrastructure.db.models import Subscription, User
 from app.infrastructure.jwt import JwtAccessTokens
@@ -42,9 +45,7 @@ def create_container(settings: Settings) -> Container:
     """Подключить реализации портов к сценарию входа."""
     if not settings.bot_username:
         raise ValueError("Укажите BOT_USERNAME.")
-    engine = create_async_engine(
-        settings.database_url, pool_pre_ping=True, connect_args={"server_settings": {"timezone": "UTC"}}
-    )
+    engine = create_database_engine(settings.database_url)
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     accounts = PostgresAccounts(async_sessionmaker(engine))
     auth = AuthService(accounts, RedisLoginStore(redis), settings.bot_username, settings.telegram_auth_ttl_seconds)
@@ -62,10 +63,14 @@ def create_app() -> FastAPI:
     if not settings.admin_username or not admin_password:
         raise ValueError("Укажите ADMIN_USERNAME и ADMIN_PASSWORD.")
 
+    fernet = settings.shop_cipher()
     container = create_container(settings)
     sessions = SessionService(
         container.accounts, JwtAccessTokens(jwt_secret, settings.jwt_ttl_seconds), container.auth.logins
     )
+    database = async_sessionmaker(container.engine, expire_on_commit=False)
+    broker = create_reviews_broker(settings)
+    sync_shop_products = register_catalog_sync(broker, database, fernet)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -73,10 +78,14 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
-            await container.close()
+            try:
+                await broker.shutdown()
+            finally:
+                await container.close()
 
     app = FastAPI(title="M14", lifespan=lifespan)
     app.include_router(create_auth_router(container.auth, sessions))
+    app.include_router(create_catalog_router(sessions, database, fernet, sync_shop_products.kiq))
     mount_admin(
         app,
         container.engine,
@@ -112,6 +121,6 @@ async def run_bot() -> None:
             await container.close()
 
 
-def create_reviews_broker() -> RedisStreamBroker:
+def create_reviews_broker(settings: Settings) -> RedisStreamBroker:
     """Подключить Taskiq к выделенной очереди отзывов в Redis."""
-    return RedisStreamBroker(Settings().redis_url, queue_name="reviews", consumer_group_name="reviews", consumer_id="0")
+    return RedisStreamBroker(settings.redis_url, queue_name="reviews", consumer_group_name="reviews", consumer_id="0")

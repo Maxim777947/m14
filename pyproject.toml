@@ -7,7 +7,9 @@ dependencies = [
     "aiogram>=3.20,<4",
     "alembic>=1.15,<2",
     "asyncpg>=0.30,<1",
+    "cryptography>=51.0.1",
     "fastapi>=0.115,<1",
+    "httpx>=0.29.0",
     "pydantic-settings>=2.8,<3",
     "pyjwt>=2.10,<3",
     "redis>=5,<8",
@@ -15,6 +17,7 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0,<2.1",
     "taskiq>=0.12,<0.13",
     "taskiq-redis>=1.0,<2",
+    "tenacity>=9.2.1",
     "uvicorn>=0.34,<1",
 ]
 

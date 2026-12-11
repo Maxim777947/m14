@@ -66,13 +66,22 @@ class Shop(Base):
     """Магазин пользователя на маркетплейсе."""
 
     __tablename__ = "shops"
-    __table_args__ = (UniqueConstraint("user_id", "marketplace", "external_id"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "marketplace", "external_id"),
+        CheckConstraint("reviews_mode IN ('test', 'live')", name="reviews_mode"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     marketplace: Mapped[str] = mapped_column(String(32))
     external_id: Mapped[str] = mapped_column(String(128))
     name: Mapped[str] = mapped_column(String(255))
+    api_key_encrypted: Mapped[str | None] = mapped_column(Text)
+    api_key_masked: Mapped[str | None] = mapped_column(String(16))
+    sandbox: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    reviews_mode: Mapped[str] = mapped_column(String(16), server_default="test")
+    sync_status: Mapped[str] = mapped_column(String(16), server_default="idle")
+    sync_id: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -103,6 +112,9 @@ class Product(Base):
     shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id", ondelete="CASCADE"))
     external_id: Mapped[str] = mapped_column(String(128))
     name: Mapped[str] = mapped_column(String(255))
+    article: Mapped[str] = mapped_column(String(255), server_default="")
+    photo_url: Mapped[str | None] = mapped_column(Text)
+    seo_keywords: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
 
 
 class Feedback(Base):

@@ -3,7 +3,7 @@ x-app: &app
   image: m14-app:local
   restart: unless-stopped
 
-x-database-url: &database-url postgresql+asyncpg://m14:m14@postgres:5432/m14
+x-database-url: &database-url ${DATABASE_URL:?set DATABASE_URL in .env}
 x-redis-url: &redis-url redis://redis:6379/0
 
 services:
@@ -11,13 +11,13 @@ services:
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: m14
-      POSTGRES_USER: m14
-      POSTGRES_PASSWORD: m14
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "m14", "-d", "m14"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -46,6 +46,7 @@ services:
       TELEGRAM_AUTH_TTL_SECONDS: ${TELEGRAM_AUTH_TTL_SECONDS:-300}
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-3600}
+      SHOP_FERNET_KEY: ${SHOP_FERNET_KEY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
@@ -78,9 +79,11 @@ services:
     <<: *app
     command: ["taskiq", "worker", "app.worker:broker", "--workers", "1"]
     environment:
+      DATABASE_URL: *database-url
       REDIS_URL: *redis-url
+      SHOP_FERNET_KEY: ${SHOP_FERNET_KEY:-}
     depends_on:
-      redis:
+      api:
         condition: service_healthy
 
 volumes:

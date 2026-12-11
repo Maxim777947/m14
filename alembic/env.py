@@ -29,6 +29,8 @@ async def run_online(url: str) -> None:
 
 
 url = Settings().database_url
+if not url:
+    raise ValueError("Укажите DATABASE_URL.")
 if context.is_offline_mode():
     context.configure(url=url, target_metadata=Base.metadata, literal_binds=True, dialect_opts={"paramstyle": "named"})
     with context.begin_transaction():

@@ -1,5 +1,20 @@
-"""Точка входа Taskiq для очереди отзывов."""
+"""Точка входа Taskiq для фоновых задач магазинов."""
 
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from taskiq import TaskiqEvents, TaskiqState
+
+from app.config import Settings
 from app.container import create_reviews_broker
+from app.infrastructure.catalog_sync import register_catalog_sync
+from app.infrastructure.db import create_database_engine
 
-broker = create_reviews_broker()
+settings = Settings()
+engine = create_database_engine(settings.database_url)
+broker = create_reviews_broker(settings)
+register_catalog_sync(broker, async_sessionmaker(engine), settings.shop_cipher())
+
+
+@broker.on_event(TaskiqEvents.WORKER_SHUTDOWN)
+async def close_database(_: TaskiqState) -> None:
+    """Закрыть пул PostgreSQL при остановке обработчика."""
+    await engine.dispose()
