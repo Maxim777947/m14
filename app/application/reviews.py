@@ -1,6 +1,7 @@
 """Shared review workflow for Taskiq, the dashboard and Telegram."""
 
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -27,6 +28,23 @@ logger = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
 EDITABLE = ("new", "draft_ready", "generation_error", "send_error")
 SENDABLE = ("draft_ready", "send_error")
+WB_SANDBOX_REVIEW_TEXT = re.compile(r"Текст отзыва с id=(\S+) для товара [cс] nmID=[0-9]+")
+WB_SANDBOX_PROS = re.compile(r"Описание достоинств товара [cс] nmID=[0-9]+")
+WB_SANDBOX_CONS = re.compile(r"Описание недостатков товара [cс] nmID=[0-9]+")
+
+
+def review_content(shop: Shop, review: Review | IncomingReview) -> dict[str, str]:
+    """Remove generated WB Sandbox placeholders without changing buyer-provided feedback."""
+    fields = {"text": review.text, "pros": review.pros, "cons": review.cons}
+    if shop.marketplace == "wb" and shop.sandbox and review.type == "review":
+        match = WB_SANDBOX_REVIEW_TEXT.fullmatch(" ".join(review.text.split()))
+        if match and match[1] == review.external_id:
+            fields["text"] = ""
+        if WB_SANDBOX_PROS.fullmatch(" ".join(review.pros.split())):
+            fields["pros"] = ""
+        if WB_SANDBOX_CONS.fullmatch(" ".join(review.cons.split())):
+            fields["cons"] = ""
+    return fields
 
 
 class ReviewError(Exception):
@@ -128,6 +146,7 @@ class ReviewService:
             for item in incoming:
                 product = await self.find_product(db, shop, item.article, item.product_ref)
                 values = item.model_dump()
+                values.update(review_content(shop, item))
                 if product:
                     values.update(article=product.article, product_name=product.name)
                 await db.execute(
@@ -185,15 +204,26 @@ class ReviewService:
                     raise ReviewError("Для обращения включено правило «Игнорировать».")
                 review.routing, review.status = "ignore", "ignored"
                 return review
-            review.routing = "telegram" if manual else route
+            for field, value in review_content(shop, review).items():
+                setattr(review, field, value)
+            if not manual:
+                review.routing = route
+            elif review.routing != "manual":
+                review.routing = "telegram"
             review.status, review.generation_started_at = "generating", datetime.now(UTC)
         async with self.sessions.begin() as db:
             review, shop = await self.get_review(db, review_id, user_id, lock=True)
             if review.status != "generating":
                 return review
             try:
-                template = empty_template(review, rules, product.name if product else review.product_name or "товар")
+                template = empty_template(review, rules)
                 subscription = None
+                if shop.marketplace == "wb" and shop.sandbox and review.rating == 5:
+                    logger.info(
+                        "WB Sandbox review %d: templates_enabled=%s has_text=%s has_pros=%s has_cons=%s source=%s",
+                        review.id, rules.templates_enabled, bool(review.text.strip()), bool(review.pros.strip()),
+                        bool(review.cons.strip()), "template" if template is not None else "ai",
+                    )
                 if template is None:
                     subscription = await self.check_quota(db, shop.user_id)
                     template = await self.ai.reply(review, product, rules)
@@ -204,6 +234,7 @@ class ReviewService:
             except AIError as error:
                 review.error = str(error)
                 review.status = "draft_ready" if review.draft else "generation_error"
+                logger.warning("Review generation failed for review %d: %s", review.id, review.error)
             return review
 
     async def expire_generation(self, shop_id: int) -> None:
@@ -227,14 +258,16 @@ class ReviewService:
                 )
             )
 
-    async def edit(self, user_id: int, review_id: int, text: str) -> Review:
+    async def edit(self, user_id: int, review_id: int, text: str, *, allow_skipped: bool = False) -> Review:
         async with self.sessions.begin() as db:
             review, shop = await self.get_review(db, review_id, user_id, lock=True)
-            if review.status not in EDITABLE:
+            restoring_skipped = allow_skipped and review.status == "ignored"
+            if review.status not in EDITABLE and not restoring_skipped:
                 raise ReviewError("Ответ уже недоступен для правки.")
             if blocked(text, (await self.policies(db, shop.id)).stop_words):
                 raise ReviewError("Текст содержит стоп-слово.", 422)
-            review.draft, review.status, review.error, review.routing = text, "draft_ready", None, "telegram"
+            review.draft, review.status, review.error = text, "draft_ready", None
+            review.routing = "manual" if restoring_skipped or review.routing == "manual" else "telegram"
             return review
 
     async def skip(self, user_id: int, review_id: int) -> Review:
@@ -256,7 +289,7 @@ class ReviewService:
             if blocked(review.draft, (await self.policies(db, shop.id)).stop_words):
                 raise ReviewError("Текст содержит стоп-слово.", 422)
             review.status, review.sending_at, review.error = "sending", datetime.now(UTC), None
-            if user_id is not None:
+            if user_id is not None and review.routing != "manual":
                 review.routing = "telegram"
         simulated = self.settings.marketplace_mock_mode or shop.reviews_mode != "live"
         status, message = "published", None

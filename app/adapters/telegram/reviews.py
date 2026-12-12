@@ -7,7 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
-from app.application.reviews import ReviewError, ReviewService
+from app.application.reviews import ReviewError, ReviewService, review_content
 from app.domain.reviews import ReplyText
 from app.infrastructure.db.models import Review, Shop, User
 
@@ -34,11 +34,17 @@ def moderation_buttons(review_id: int) -> InlineKeyboardMarkup:
 
 async def send_moderation(bot: Bot, chat_id: int, shop: Shop, review: Review) -> None:
     marker = f"{review.rating}★" if review.rating else "Вопрос о товаре"
-    body = "\n".join(filter(None, (review.text, review.pros, review.cons)))[:700] or "Без текста"
+    fields = review_content(shop, review)
+    lines = [fields["text"].strip()]
+    if pros := fields["pros"].strip():
+        lines.append(f"Плюсы: {pros}")
+    if cons := fields["cons"].strip():
+        lines.append(f"Минусы: {cons}")
+    body = "\n".join(filter(None, lines))[:700] or "Без текста"
     await bot.send_message(
         chat_id,
         f"{shop.name[:160]} · {marker}\n{review.product_name or review.article}\n\n"
-        f"{body}\n\nЧерновик\n{(review.draft or '')[:2500]}",
+        f"{body}\n\nЧерновик ответа\n{(review.draft or '')[:2500]}",
         reply_markup=moderation_buttons(review.id),
     )
 

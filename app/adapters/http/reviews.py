@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from taskiq.exceptions import SendTaskError
@@ -15,7 +15,7 @@ from taskiq.exceptions import SendTaskError
 from app.adapters.http.auth import bearer, invalid_session
 from app.adapters.http.catalog import MAX_ID, CatalogRoute, Marketplace, ResourceId
 from app.application.auth import SessionService
-from app.application.reviews import MOSCOW, ReviewError, ReviewService
+from app.application.reviews import MOSCOW, ReviewError, ReviewService, review_content
 from app.domain.reviews import Analysis, Kind, ReplyText, ReviewRules
 from app.infrastructure.db.models import Review, ReviewPolicy, ReviewReport, Shop
 
@@ -56,6 +56,9 @@ class ReviewView(BaseModel):
 class ReviewPage(BaseModel):
     items: list[ReviewView]
     next_before: int | None
+    page: int | None = None
+    total_pages: int | None = None
+    total: int | None = None
 
 
 class DraftInput(BaseModel):
@@ -153,9 +156,10 @@ def create_reviews_router(
         kind: Kind | None = None,
         status: ReviewStatus | None = None,
         before: Annotated[int | None, Query(gt=0, le=MAX_ID)] = None,
+        page: Annotated[int | None, Query(ge=1, le=MAX_ID)] = None,
     ) -> ReviewPage:
         query = (
-            select(Review)
+            select(Review, Shop)
             .join(Shop, Shop.id == Review.shop_id)
             .where(
                 service.shop_scope(),
@@ -171,13 +175,31 @@ def create_reviews_router(
         ):
             if value is not None:
                 query = query.where(field == value)
-        if before is not None:
-            query = query.where(Review.id < before)
         limit = 30
-        rows = list(await db.scalars(query.order_by(Review.id.desc()).limit(limit + 1)))
+        total = total_pages = current_page = None
+        if page is not None or before is not None:
+            matching_ids = query.with_only_columns(Review.id).subquery()
+            counts = select(func.count()).select_from(matching_ids)
+            if before is not None:
+                counts = counts.add_columns(func.count().filter(matching_ids.c.id >= before))
+            total, *preceding = (await db.execute(counts)).one()
+            total_pages = (total + limit - 1) // limit
+            requested_page = page if page is not None else preceding[0] // limit + 1
+            current_page = min(requested_page, max(1, total_pages))
+            if page is not None:
+                query = query.offset((current_page - 1) * limit)
+            else:
+                query = query.where(Review.id < before)
+        rows = (await db.execute(query.order_by(Review.id.desc()).limit(limit + 1))).all()
         return ReviewPage(
-            items=[ReviewView.model_validate(review) for review in rows[:limit]],
-            next_before=rows[limit - 1].id if len(rows) > limit else None,
+            items=[
+                ReviewView.model_validate(review).model_copy(update=review_content(shop, review))
+                for review, shop in rows[:limit]
+            ],
+            next_before=rows[limit - 1][0].id if len(rows) > limit else None,
+            page=current_page,
+            total_pages=total_pages,
+            total=total,
         )
 
     @router.post("/reviews/poll", status_code=202)
@@ -192,7 +214,7 @@ def create_reviews_router(
 
     @router.patch("/reviews/{review_id}/draft")
     async def edit_review(review_id: ResourceId, data: DraftInput, user_id: Owner) -> ReviewView:
-        return await workflow(service.edit(user_id, review_id, data.text))
+        return await workflow(service.edit(user_id, review_id, data.text, allow_skipped=True))
 
     @router.post("/reviews/{review_id}/regenerate")
     async def generate_review(review_id: ResourceId, user_id: Owner) -> ReviewView:

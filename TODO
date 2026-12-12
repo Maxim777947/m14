@@ -7,11 +7,11 @@ curl -i -X POST "https://${HOST}${EP}" \
   -d '{
     "feedbacks": [
       {
-        "nmId": 470278,
-        "texts": ["ЧЕТКО ВСЕ"
-          
+        "nmId": 470406,
+        "texts": ["ХЕрня полная"
         ]
       }
     ]
   }'
+
 
