@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     review_trial_limit: int = Field(default=50, ge=0)
     review_paid_limit: int = Field(default=1000, ge=0)
     ozon_review_interval: float = Field(default=1.0, ge=0.1)
+    yookassa_shop_id: str = ""
+    yookassa_secret_key: SecretStr = SecretStr("")
+    yookassa_return_url: str = ""
+    yookassa_send_receipt: bool = False
+    yookassa_vat_code: int = Field(default=1, ge=1, le=12)
 
     def shop_cipher(self) -> Fernet | None:
         """Прочитать общий ключ шифрования магазинов для API и Taskiq."""

@@ -3,10 +3,12 @@
 from datetime import UTC, datetime
 from math import ceil
 
-from sqlalchemy import case, select, update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.billing import active, allowance
+from app.config import Settings
 from app.domain.auth import TRIAL_DURATION, Account, AccountUsage, Plan, TelegramIdentity
 from app.infrastructure.db.models import Subscription, User
 
@@ -14,12 +16,10 @@ from app.infrastructure.db.models import Subscription, User
 class PostgresAccounts:
     """Реализует атомарную регистрацию с единственной пробной подпиской."""
 
-    def __init__(
-        self, sessions: async_sessionmaker[AsyncSession], trial_limit: int = 50, paid_limit: int = 1000
-    ) -> None:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], settings: Settings) -> None:
         """Получить фабрику сессий."""
         self._sessions = sessions
-        self._limits = {Plan.TRIAL: trial_limit, Plan.PAID: paid_limit}
+        self.settings = settings
 
     async def get_or_register(self, identity: TelegramIdentity) -> int:
         """Обновить Telegram-профиль или создать его вместе с trial."""
@@ -35,7 +35,11 @@ class PostgresAccounts:
             if user_id is not None:
                 now = datetime.now(UTC)
                 session.add(
-                    Subscription(user_id=user_id, plan=Plan.TRIAL, starts_at=now, expires_at=now + TRIAL_DURATION)
+                    Subscription(
+                        user_id=user_id, plan=Plan.TRIAL, starts_at=now, expires_at=now + TRIAL_DURATION,
+                        monthly_ai_replies_left=self.settings.review_trial_limit,
+                        monthly_ai_replies_limit=self.settings.review_trial_limit,
+                    )
                 )
                 return user_id
 
@@ -54,11 +58,10 @@ class PostgresAccounts:
             return Account(user.id, user.telegram_id, user.username, user.first_name) if user else None
 
     async def get_usage(self, user_id: int) -> AccountUsage | None:
-        """Прочитать подписку и число ответов с начала месяца UTC."""
+        """Прочитать доступные ответы и статус текущей подписки."""
         now = datetime.now(UTC)
-        replies = case((Subscription.ai_period == now.date().replace(day=1), Subscription.ai_used), else_=0)
         query = (
-            select(Subscription.plan, Subscription.expires_at, replies)
+            select(User.id, Subscription)
             .select_from(User)
             .outerjoin(Subscription, Subscription.user_id == User.id)
             .where(User.id == user_id)
@@ -67,7 +70,14 @@ class PostgresAccounts:
             row = (await session.execute(query)).one_or_none()
         if row is None:
             return None
-        plan, expires_at, replies_used = row
+        _, subscription = row
+        if subscription is None:
+            return AccountUsage(None, None, None, 0)
+        expires_at = subscription.expires_at
         remaining = max(0, ceil((expires_at - now).total_seconds() / 86400)) if expires_at is not None else None
-        current_plan = Plan(plan) if plan is not None else None
-        return AccountUsage(current_plan, expires_at, remaining, replies_used, self._limits.get(current_plan))
+        limit, left = allowance(subscription, now, self.settings)
+        is_active = active(subscription, now)
+        return AccountUsage(
+            Plan(subscription.plan), expires_at, remaining, max(0, limit - left), limit,
+            left if is_active else 0, subscription.bonus_ai_replies_left, "active" if is_active else "expired",
+        )

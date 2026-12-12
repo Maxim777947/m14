@@ -10,12 +10,15 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
+    Integer,
     MetaData,
     SmallInteger,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -52,7 +55,7 @@ class Subscription(Base):
 
     __tablename__ = "subscriptions"
     __table_args__ = (
-        CheckConstraint("plan IN ('trial', 'paid')", name="plan"),
+        CheckConstraint("plan IN ('trial', 'paid', 'start', 'business', 'pro')", name="plan"),
         CheckConstraint("expires_at > starts_at", name="period"),
     )
 
@@ -63,6 +66,71 @@ class Subscription(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     ai_period: Mapped[date | None] = mapped_column(Date)
     ai_used: Mapped[int] = mapped_column(server_default="0")
+    monthly_ai_replies_left: Mapped[int | None]
+    monthly_ai_replies_limit: Mapped[int | None]
+    bonus_ai_replies_left: Mapped[int] = mapped_column(server_default="0")
+    next_credit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paid_month_kopecks: Mapped[int] = mapped_column(server_default="0")
+    sku_addon_slots: Mapped[int] = mapped_column(server_default="0")
+    sku_addon_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expiry_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    report_allowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BillingOffer(Base):
+    """Editable sale terms and resource limits."""
+
+    __tablename__ = "billing_offers"
+    __table_args__ = (
+        CheckConstraint("kind IN ('plan','credits','sku')", name="kind"),
+        CheckConstraint("price_kopecks BETWEEN 100 AND 100000000", name="price"),
+        CheckConstraint("discount_3 BETWEEN 0 AND 99 AND discount_6 BETWEEN 0 AND 99 "
+                        "AND discount_12 BETWEEN 0 AND 99", name="discounts"),
+        CheckConstraint("shops >= 0 AND sku >= 0 AND credits >= 0 AND scan_minutes >= 0 AND report_hours >= 0",
+                        name="limits"),
+    )
+
+    code: Mapped[str] = mapped_column(String(16), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8))
+    title: Mapped[str] = mapped_column(String(80))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    price_kopecks: Mapped[int] = mapped_column(Integer)
+    shops: Mapped[int] = mapped_column(server_default="0")
+    sku: Mapped[int] = mapped_column(server_default="0")
+    scan_minutes: Mapped[int] = mapped_column(server_default="0")
+    credits: Mapped[int] = mapped_column(server_default="0")
+    report_hours: Mapped[int] = mapped_column(server_default="0")
+    report_export: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    discount_3: Mapped[int] = mapped_column(server_default="0")
+    discount_6: Mapped[int] = mapped_column(server_default="0")
+    discount_12: Mapped[int] = mapped_column(server_default="0")
+
+
+class BillingPayment(Base):
+    """A durable checkout with server-calculated terms and its applied state."""
+
+    __tablename__ = "billing_payments"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'succeeded', 'canceled')", name="status"),
+        Index("ix_billing_payments_pending_offer", "user_id", "kind", unique=True,
+              postgresql_where=text("status = 'pending'")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), index=True)
+    yookassa_payment_id: Mapped[str | None] = mapped_column(String(36), unique=True)
+    kind: Mapped[str] = mapped_column(String(8))
+    offer_code: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(120))
+    months: Mapped[int] = mapped_column(SmallInteger)
+    amount_kopecks: Mapped[int]
+    terms: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16), server_default="pending")
+    confirmation_url: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Shop(Base):

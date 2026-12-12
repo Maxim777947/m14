@@ -12,11 +12,14 @@ from taskiq_redis import RedisStreamBroker
 
 from app.adapters.http.admin import AdminAuth, mount_admin
 from app.adapters.http.auth import create_auth_router
+from app.adapters.http.billing import create_billing_router
 from app.adapters.http.catalog import create_catalog_router
 from app.adapters.http.reviews import create_reviews_router
+from app.adapters.telegram.billing import create_billing_telegram_router
 from app.adapters.telegram.reviews import create_reviews_telegram_router
 from app.adapters.telegram.router import create_telegram_router
 from app.application.auth import AuthService, SessionService
+from app.application.billing import BillingService
 from app.application.reviews import ReviewService
 from app.config import Settings
 from app.infrastructure.catalog_sync import register_catalog_sync
@@ -51,11 +54,7 @@ def create_container(settings: Settings) -> Container:
         raise ValueError("Укажите BOT_USERNAME.")
     engine = create_database_engine(settings.database_url)
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
-    accounts = PostgresAccounts(
-        async_sessionmaker(engine),
-        settings.review_trial_limit,
-        settings.review_paid_limit,
-    )
+    accounts = PostgresAccounts(async_sessionmaker(engine), settings)
     auth = AuthService(accounts, RedisLoginStore(redis), settings.bot_username, settings.telegram_auth_ttl_seconds)
     return Container(engine, redis, accounts, auth)
 
@@ -98,6 +97,7 @@ def create_app() -> FastAPI:
     app.include_router(create_auth_router(container.auth, sessions))
     app.include_router(create_catalog_router(sessions, database, fernet, sync_shop_products.kiq, mock_mode=mock_mode))
     app.include_router(create_reviews_router(sessions, review_service, poll_reviews.kiq, analyze_report.kiq))
+    app.include_router(create_billing_router(sessions, BillingService(settings, database)))
     mount_admin(
         app,
         container.engine,
@@ -135,6 +135,9 @@ async def run_bot() -> None:
                 None if settings.marketplace_mock_mode else settings.shop_cipher(),
             )
             dispatcher.include_router(create_reviews_telegram_router(reviews))
+            dispatcher.include_router(create_billing_telegram_router(
+                BillingService(settings, reviews.sessions), container.redis,
+            ))
             await dispatcher.start_polling(bot, close_bot_session=False)
         finally:
             await container.close()

@@ -12,6 +12,9 @@ class Plan(StrEnum):
 
     TRIAL = "trial"
     PAID = "paid"
+    START = "start"
+    BUSINESS = "business"
+    PRO = "pro"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,3 +45,6 @@ class AccountUsage:
     subscription_days_remaining: int | None
     replies_used: int
     replies_limit: int | None = None
+    monthly_ai_replies_left: int = 0
+    bonus_ai_replies_left: int = 0
+    subscription_status: str = "expired"

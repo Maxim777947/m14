@@ -2,7 +2,7 @@
 
 import logging
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
@@ -11,9 +11,10 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.billing import active, allowance, consume_credit, subscription_for
 from app.config import Settings
 from app.domain.reviews import IncomingReview, ReviewRules
-from app.infrastructure.db.models import Product, Review, ReviewPolicy, ReviewReport, Shop, Subscription
+from app.infrastructure.db.models import BillingOffer, Product, Review, ReviewPolicy, ReviewReport, Shop, Subscription
 from app.infrastructure.demo_catalog import DEMO_SHOP_EXTERNAL_ID
 from app.infrastructure.review_ai import AIError, ReviewAI, blocked, empty_template
 from app.infrastructure.review_marketplaces import (
@@ -178,14 +179,10 @@ class ReviewService:
         if self.settings.marketplace_mock_mode:
             return None
         now = datetime.now(UTC)
-        period = now.date().replace(day=1)
-        subscription = await db.scalar(select(Subscription).where(Subscription.user_id == user_id).with_for_update())
-        if subscription is None or not subscription.starts_at <= now < subscription.expires_at:
+        subscription = await subscription_for(db, user_id, lock=True)
+        if subscription is None or not active(subscription, now):
             raise AIError("Для генерации нужна активная подписка.")
-        limit = self.settings.review_trial_limit if subscription.plan == "trial" else self.settings.review_paid_limit
-        if subscription.ai_period != period:
-            subscription.ai_period, subscription.ai_used = period, 0
-        if subscription.ai_used >= limit:
+        if not allowance(subscription, now, self.settings)[1] and not subscription.bonus_ai_replies_left:
             raise AIError("Квота ИИ-ответов исчерпана.")
         return subscription
 
@@ -196,6 +193,9 @@ class ReviewService:
             manual = user_id is not None
             if (manual and review.status not in EDITABLE) or (not manual and review.status != "new"):
                 raise ReviewError("Обращение уже обработано.")
+            if not manual and not self.settings.marketplace_mock_mode:
+                if not active(await subscription_for(db, shop.user_id), datetime.now(UTC)):
+                    raise ReviewError("Автоответы приостановлены до оплаты подписки.")
             rules = await self.policies(db, shop.id)
             product = await self.find_product(db, shop, review.article, review.product_ref)
             route = rules.route(review.rating, product.article if product else review.article)
@@ -228,7 +228,7 @@ class ReviewService:
                     subscription = await self.check_quota(db, shop.user_id)
                     template = await self.ai.reply(review, product, rules)
                 if subscription is not None:
-                    subscription.ai_used += 1
+                    consume_credit(subscription, datetime.now(UTC), self.settings)
                 review.draft, review.status, review.error = template, "draft_ready", None
                 review.notified_at = None
             except AIError as error:
@@ -286,6 +286,9 @@ class ReviewService:
                 return review
             if not review.draft or review.status not in SENDABLE or (user_id is None and review.routing != "auto"):
                 raise ReviewError("Доступного для отправки черновика нет.")
+            if user_id is None and not self.settings.marketplace_mock_mode:
+                if not active(await subscription_for(db, shop.user_id), datetime.now(UTC)):
+                    raise ReviewError("Автопубликация приостановлена до оплаты подписки.")
             if blocked(review.draft, (await self.policies(db, shop.id)).stop_words):
                 raise ReviewError("Текст содержит стоп-слово.", 422)
             review.status, review.sending_at, review.error = "sending", datetime.now(UTC), None
@@ -386,6 +389,15 @@ class ReviewService:
         async with self.sessions.begin() as db:
             await self.owned_shop(db, user_id, shop_id)
             values = dict(shop_id=shop_id, article=article, period_from=start, period_to=end, scheduled=scheduled)
+            now = datetime.now(UTC)
+            subscription = None
+            report_hours = 0
+            if not self.settings.marketplace_mock_mode:
+                subscription = await subscription_for(db, user_id, lock=True)
+                if subscription is None or not active(subscription, now):
+                    raise ReviewError("Для отчёта нужна активная подписка.", 403)
+                offer = await db.get(BillingOffer, subscription.plan)
+                report_hours = offer.report_hours if offer else 168
             statement = insert(ReviewReport).values(**values).on_conflict_do_nothing().returning(ReviewReport.id)
             report_id = await db.scalar(statement)
             if report_id is None:
@@ -393,6 +405,16 @@ class ReviewService:
                 if existing.status == "failed":
                     existing.status = "pending"
                 report_id = existing.id
+            elif subscription is not None:
+                if not report_hours or (subscription.report_allowed_at and now < subscription.report_allowed_at):
+                    raise ReviewError("Лимит отчётов по тарифу исчерпан.", 429)
+                if report_hours in (24, 168):
+                    day = now.astimezone(MOSCOW).date()
+                    days = 1 if report_hours == 24 else 7 - day.weekday()
+                    next_day = day + timedelta(days=days)
+                    subscription.report_allowed_at = datetime.combine(next_day, time.min, tzinfo=MOSCOW)
+                else:
+                    subscription.report_allowed_at = now + timedelta(hours=report_hours)
             return report_id
 
     async def run_report(self, report_id: int) -> None:
@@ -409,6 +431,10 @@ class ReviewService:
             )
             if report is None:
                 return
+            if not self.settings.marketplace_mock_mode:
+                owner = await db.scalar(select(Shop.user_id).where(Shop.id == report.shop_id))
+                if not active(await subscription_for(db, owner), datetime.now(UTC)):
+                    return
             query = select(Review).where(
                 Review.shop_id == report.shop_id,
                 Review.rating.between(1, 3),

@@ -1,10 +1,12 @@
 """Owner-scoped settings, inbox and analytics endpoints."""
 
+import csv
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from io import StringIO
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
@@ -15,9 +17,10 @@ from taskiq.exceptions import SendTaskError
 from app.adapters.http.auth import bearer, invalid_session
 from app.adapters.http.catalog import MAX_ID, CatalogRoute, Marketplace, ResourceId
 from app.application.auth import SessionService
+from app.application.billing import active, subscription_for
 from app.application.reviews import MOSCOW, ReviewError, ReviewService, review_content
 from app.domain.reviews import Analysis, Kind, ReplyText, ReviewRules
-from app.infrastructure.db.models import Review, ReviewPolicy, ReviewReport, Shop
+from app.infrastructure.db.models import BillingOffer, Review, ReviewPolicy, ReviewReport, Shop
 
 ReviewStatus = Literal[
     "new",
@@ -85,9 +88,10 @@ class ReportView(BaseModel):
     status: Literal["pending", "ready", "failed"]
     result: ReportResult | None
     error: str | None
+    can_export: bool = False
 
 
-def report_view(report: ReviewReport) -> ReportView:
+def report_view(report: ReviewReport, *, can_export: bool = False) -> ReportView:
     return ReportView(
         id=report.id,
         shop_id=report.shop_id,
@@ -97,6 +101,7 @@ def report_view(report: ReviewReport) -> ReportView:
         status=report.status,
         result=ReportResult.model_validate(report.result) if report.status == "ready" else None,
         error=(report.result or {}).get("error"),
+        can_export=can_export and report.status == "ready",
     )
 
 
@@ -127,6 +132,13 @@ def create_reviews_router(
 
     Owner = Annotated[int, Depends(owner)]
     Database = Annotated[AsyncSession, Depends(database)]
+
+    async def export_allowed(db: AsyncSession, user_id: int) -> bool:
+        subscription = await subscription_for(db, user_id)
+        if subscription is None or not active(subscription, datetime.now(UTC)):
+            return False
+        offer = await db.get(BillingOffer, subscription.plan)
+        return offer is not None and offer.report_export
 
     @router.get("/shops/{shop_id}/review-rules")
     async def read_rules(shop_id: ResourceId, user_id: Owner, db: Database) -> ReviewRules:
@@ -230,6 +242,7 @@ def create_reviews_router(
 
     @router.get("/review-reports")
     async def list_reports(user_id: Owner, db: Database) -> list[ReportView]:
+        can_export = await export_allowed(db, user_id)
         rows = await db.scalars(
             select(ReviewReport)
             .join(Shop, Shop.id == ReviewReport.shop_id)
@@ -240,7 +253,31 @@ def create_reviews_router(
             .order_by(ReviewReport.id.desc())
             .limit(30)
         )
-        return [report_view(row) for row in rows]
+        return [report_view(row, can_export=can_export) for row in rows]
+
+    @router.get("/review-reports/{report_id}/export", response_class=Response,
+                responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}})
+    async def export_report(report_id: ResourceId, user_id: Owner, db: Database) -> Response:
+        report = await db.scalar(select(ReviewReport).join(Shop, Shop.id == ReviewReport.shop_id).where(
+            ReviewReport.id == report_id, Shop.user_id == user_id, service.shop_scope(), ReviewReport.status == "ready",
+        ))
+        if report is None:
+            raise HTTPException(404, "Готовый отчёт не найден.")
+        if not await export_allowed(db, user_id):
+            raise HTTPException(403, "Экспорт недоступен на текущем тарифе.")
+        result = ReportResult.model_validate(report.result)
+        output = StringIO()
+        writer = csv.writer(output, delimiter=";")
+        writer.writerow(["Причина", "Отзывы", "Доля, %"])
+        for reason in result.reasons:
+            writer.writerow([csv_text(reason.reason), reason.count, reason.percent])
+        writer.writerow(["Рекомендации"])
+        writer.writerows([csv_text(item)] for item in result.recommendations)
+        return Response(
+            "\ufeff" + output.getvalue(), media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="m14-report-{report_id}.csv"',
+                     "Cache-Control": "no-store"},
+        )
 
     @router.post("/review-reports", status_code=202)
     async def create_report(data: ReportInput, user_id: Owner) -> dict[str, int]:
@@ -257,3 +294,7 @@ def create_reviews_router(
         return {"id": report_id}
 
     return router
+
+
+def csv_text(value: str) -> str:
+    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value

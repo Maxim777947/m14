@@ -9,8 +9,9 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.adapters.telegram.reviews import send_moderation
+from app.application.billing import active, subscription_for
 from app.application.reviews import MOSCOW, ReviewError, ReviewService
-from app.infrastructure.db.models import Review, ReviewDigest, ReviewReport, Shop, User
+from app.infrastructure.db.models import Review, ReviewDigest, ReviewReport, Shop, Subscription, User
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,9 @@ def register_review_tasks(broker, service: ReviewService):
             except Exception as error:
                 logger.warning("Review intake failed for shop %d (%s)", shop.id, type(error).__name__)
             async with service.sessions() as db:
+                if not service.settings.marketplace_mock_mode:
+                    if not active(await subscription_for(db, shop.user_id), datetime.now(UTC)):
+                        continue
                 pending = list(
                     await db.scalars(
                         select(Review.id)
@@ -162,18 +166,15 @@ def register_review_tasks(broker, service: ReviewService):
                 if review.status == "draft_ready" and not service.settings.marketplace_mock_mode:
                     break
         async with service.sessions() as db:
-            pending_reports = list(
-                await db.scalars(
-                    select(ReviewReport.id)
-                    .join(Shop, Shop.id == ReviewReport.shop_id)
-                    .where(
-                        scope,
-                        ReviewReport.status == "pending",
-                    )
-                    .order_by(ReviewReport.id)
-                    .limit(20)
-                )
+            query = select(ReviewReport.id).join(Shop, Shop.id == ReviewReport.shop_id).where(
+                scope, ReviewReport.status == "pending",
             )
+            if not service.settings.marketplace_mock_mode:
+                now = datetime.now(UTC)
+                query = query.join(Subscription, Subscription.user_id == Shop.user_id).where(
+                    Subscription.starts_at <= now, Subscription.expires_at > now,
+                )
+            pending_reports = list(await db.scalars(query.order_by(ReviewReport.id).limit(20)))
         for report_id in pending_reports:
             await service.run_report(report_id)
         await send_notifications(service, user_id)
@@ -195,7 +196,10 @@ def register_review_tasks(broker, service: ReviewService):
         async with service.sessions() as db:
             shops = list(await db.scalars(select(Shop).where(service.shop_scope())))
         for shop in shops:
-            report_id = await service.request_report(shop.user_id, shop.id, "", start, end, scheduled=True)
+            try:
+                report_id = await service.request_report(shop.user_id, shop.id, "", start, end, scheduled=True)
+            except ReviewError:
+                continue
             await analyze_report.kiq(report_id)
 
     @broker.task(

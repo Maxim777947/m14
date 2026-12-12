@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -19,7 +20,8 @@ from taskiq.exceptions import SendTaskError
 
 from app.adapters.http.auth import bearer, invalid_session
 from app.application.auth import SessionService
-from app.infrastructure.db.models import Product, Shop
+from app.application.billing import active, subscription_for
+from app.infrastructure.db.models import BillingOffer, Product, Shop, User
 from app.infrastructure.demo_catalog import DEMO_SHOP_EXTERNAL_ID
 from app.infrastructure.marketplaces import InvalidCredentials, MarketplaceError, catalog_client
 
@@ -245,6 +247,16 @@ def create_catalog_router(
             shop.external_id = f"sandbox:{seller_id}" if data.sandbox else seller_id
             set_key(shop, api_key, encryption)
         prepare_sync(shop)
+        if not mock_mode:
+            await db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+            subscription = await subscription_for(db, user_id)
+            if subscription is None or not active(subscription, datetime.now(UTC)):
+                raise HTTPException(403, "Для подключения магазина нужна активная подписка.")
+            offer = await db.get(BillingOffer, subscription.plan)
+            if offer is not None:
+                connected = await db.scalar(select(func.count()).select_from(owned_shops(user_id).subquery()))
+                if connected >= offer.shops:
+                    raise HTTPException(409, "Достигнут лимит магазинов по тарифу.")
         statement = insert(Shop).values(
             user_id=shop.user_id,
             marketplace=shop.marketplace,
