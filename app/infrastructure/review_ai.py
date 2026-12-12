@@ -5,7 +5,7 @@ import re
 import unicodedata
 from random import choice
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 from pydantic import ValidationError
 
 from app.config import Settings
@@ -16,6 +16,15 @@ PROVIDER_URLS = {
     "openai": "https://api.openai.com/v1",
     "deepseek": "https://api.deepseek.com/v1",
     "yandex": "https://ai.api.cloud.yandex.net/v1",
+}
+STATUS_DETAILS = {
+    400: "Проверьте модель и параметры запроса.",
+    401: "Поставщик ИИ отклонил API-ключ.",
+    402: "Проверьте баланс у поставщика ИИ.",
+    403: "У ключа нет доступа к выбранной модели или поставщику.",
+    404: "Проверьте адрес API и имя модели.",
+    422: "Поставщик ИИ не поддерживает параметры запроса.",
+    429: "Поставщик ИИ ограничил частоту запросов. Повторите позже.",
 }
 
 
@@ -87,6 +96,13 @@ class ReviewAI:
             ) as client:
                 completion = await client.chat.completions.create(**params)
                 content = completion.choices[0].message.content
+        except APITimeoutError:
+            raise AIError("Поставщик ИИ не ответил вовремя. Повторите позже.") from None
+        except APIConnectionError:
+            raise AIError("Нет соединения с поставщиком ИИ. Проверьте адрес API и сеть.") from None
+        except APIStatusError as error:
+            detail = STATUS_DETAILS.get(error.status_code, "Повторите попытку позже.")
+            raise AIError(f"Ошибка поставщика ИИ (HTTP {error.status_code}). {detail}") from None
         except Exception:
             raise AIError("Не удалось получить ответ от поставщика ИИ.") from None
         if not content or not content.strip():

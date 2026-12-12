@@ -108,7 +108,7 @@ async def send_notifications(service: ReviewService, user_id: int | None = None)
 def register_review_tasks(broker, service: ReviewService):
     """Register matching jobs on the API producer, scheduler and worker."""
 
-    @broker.task(task_name="poll_reviews", schedule=[{"cron": "*/6 * * * *"}])
+    @broker.task(task_name="poll_reviews", schedule=[{"cron": "* * * * *"}])
     async def poll_reviews(user_id: int | None = None) -> None:
         scope = service.shop_scope()
         if user_id is not None:

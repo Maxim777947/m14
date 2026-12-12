@@ -1,0 +1,17 @@
+HOST="feedbacks-api-sandbox.wildberries.ru"
+EP="/api/v1/test/make/feedbacks/batch"
+
+curl -i -X POST "https://${HOST}${EP}" \
+  -H "Authorization: eyJhbGciOiJFUzI1NiIsImtpZCI6IjIwMjYwOTAzdjEiLCJ0eXAiOiJKV1QifQ.eyJhY2MiOjIsImMiOiJydSIsImVudCI6MSwiZXhwIjoxODEyNzY3MzQyLCJpZCI6IjAxYTI2NTgxLWU4NjEtN2MyZS1hODFjLTAzZmEyMTAzZDJlOSIsImlpZCI6NTI0NDcyODUsIm9pZCI6MTM2MzY1OSwicyI6MCwic2lkIjoiZWZlZGNhNzAtMzEyNC00YmUxLThiYmUtYWY1OTI3NWU2NjllIiwidCI6dHJ1ZSwidWlkIjo1MjQ0NzI4NX0.rVCh8CxGdaLmywM1eHFOa_ug7fNaet_AldAf-FwKGJj3UUKtcrVlylugHk0mi14HDJaYwmFSRQo9M4FhLmv5Rw" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "feedbacks": [
+      {
+        "nmId": 470278,
+        "texts": ["ЧЕТКО ВСЕ"
+          
+        ]
+      }
+    ]
+  }'
+

@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from taskiq.exceptions import SendTaskError
@@ -110,10 +110,13 @@ class ProductView(BaseModel):
 
 
 class ProductPage(BaseModel):
-    """A page of matching products with a cursor for the next page."""
+    """A page of matching products with numbered pagination and a legacy cursor."""
 
     items: list[ProductView]
     next_after: int | None
+    page: int | None = None
+    total_pages: int | None = None
+    total: int | None = None
 
 
 class ProductUpdate(BaseModel):
@@ -318,11 +321,12 @@ def create_catalog_router(
         shop_id: Annotated[int | None, Query(gt=0, le=MAX_ID)] = None,
         after: Annotated[int, Query(ge=0, le=MAX_ID)] = 0,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        page: Annotated[int | None, Query(ge=1, le=MAX_ID)] = None,
     ) -> ProductPage:
         shops = owned_shops(user_id)
         if shop_id is not None:
             shops = shops.where(Shop.id == shop_id)
-        query = select(Product).where(Product.shop_id.in_(shops.with_only_columns(Shop.id)), Product.id > after)
+        query = select(Product).where(Product.shop_id.in_(shops.with_only_columns(Shop.id)))
         if article := q.strip():
             query = query.where(
                 or_(
@@ -330,10 +334,25 @@ def create_catalog_router(
                     Product.external_id.icontains(article, autoescape=True),
                 )
             )
+        total = total_pages = current_page = None
+        if page is not None or after:
+            matching_ids = query.with_only_columns(Product.id).subquery()
+            counts = select(func.count(), func.count().filter(matching_ids.c.id <= after)).select_from(matching_ids)
+            total, preceding = (await db.execute(counts)).one()
+            total_pages = (total + limit - 1) // limit
+            current_page = min(page if page is not None else preceding // limit + 1, max(total_pages, 1))
+
+        if page is None:
+            query = query.where(Product.id > after)
+        else:
+            query = query.offset((current_page - 1) * limit)
         products = list(await db.scalars(query.order_by(Product.id).limit(limit + 1)))
         return ProductPage(
             items=[ProductView.model_validate(product) for product in products[:limit]],
             next_after=products[limit - 1].id if len(products) > limit else None,
+            page=current_page,
+            total_pages=total_pages,
+            total=total,
         )
 
     @router.patch("/products/{product_id}", tags=["products"])
